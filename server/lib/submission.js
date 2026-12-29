@@ -158,6 +158,10 @@ function migrateDraftSubmission (submission) {
     // eslint-disable-next-line
     files.map(file => { file.blobUrl = replaceBaseUrl(file.blobUrl, config.storageAccountUrl) })
   }
+  // Fix drafts saved before the export re-index fix, which may have gaps in applicationIndex
+  if (submission?.applications) {
+    reIndexApplications(submission.applications)
+  }
 }
 
 async function deleteDraftSubmission (request) {
@@ -186,6 +190,10 @@ function generateExportSubmissionFromA10 (submission, submissionRef) {
       exportSubmission.applications.push(generateExportApplicationFromA10(a10App))
     }
   })
+
+  // Export apps keep their A10 index in a10SourceApplicationIndex; applicationIndex must be sequential (0..n-1)
+  reIndexApplications(exportSubmission.applications)
+
   return exportSubmission
 }
 
@@ -194,6 +202,7 @@ function generateExportApplicationFromA10 (a10App) {
   exportApp.species.purposeCode = exportApp.a10ExportData.purposeCode
   exportApp.importerExporterDetails = exportApp.a10ExportData.importerDetails
   exportApp.a10SourceApplicationIndex = exportApp.applicationIndex
+  exportApp.a10SourceApplicationRef = a10App.applicationRef
   exportApp.species.isMultipleSpecimens = false
   exportApp.species.numberOfUnmarkedSpecimens = null
 
@@ -224,7 +233,10 @@ function cloneSubmission (request, applicationIndex) {
   delete submission.submissionStatus
   delete submission.a10SourceSubmissionRef
 
-  submission.applications.forEach(app => delete app.a10SourceApplicationIndex)
+  submission.applications.forEach(app => {
+    delete app.a10SourceApplicationIndex
+    delete app.a10SourceApplicationRef
+  })
 
   newApplication.applicationIndex = 0
   delete newApplication.applicationRef
@@ -352,14 +364,19 @@ function createApplication (request) {
 }
 
 function cloneApplication (request, applicationIndex) {
+  // Capture the source before in-progress apps are deleted, as deletion re-indexes the list
+  const sourceApplication = lodash.cloneDeep(getSubmission(request).applications[applicationIndex])
   deleteInProgressApplications(request)
   const submission = getSubmission(request)
   const applications = submission.applications
-  const clonedApplication = lodash.cloneDeep(applications[applicationIndex])
+  const clonedApplication = sourceApplication
   clonedApplication.applicationIndex = applications.length
   clonedApplication.species.uniqueIdentificationMarks = null
+  delete clonedApplication.applicationRef
+  delete clonedApplication.a10SourceApplicationIndex
+  delete clonedApplication.a10SourceApplicationRef
   applications.push(clonedApplication)
-  mergeSubmission(request, { applications })
+  setSubmission(request, submission, null)
   return clonedApplication.applicationIndex
 }
 
@@ -376,6 +393,8 @@ function deleteApplication (request, applicationIndex) {
 }
 
 function reIndexApplications (applications) {
+  // Only applicationIndex changes. a10SourceApplicationIndex / a10SourceApplicationRef point to the
+  // A10 submission and must never be changed when this submission is re-indexed.
   applications.forEach((application, index) => {
     application.applicationIndex = index
   })
@@ -417,7 +436,8 @@ function getCompletedApplications (submission, appStatuses) {
 function getApplicationIndex (applicationStatuses) {
   // This function should be used as a last resort to get the applicationIndex when the applicationIndex is not available in the URL
   // Get the applicationStatus with the highest applicationIndex that is in-progress
-  const appInProgressIndex = applicationStatuses.sort((a, b) => b.applicationIndex - a.applicationIndex).find(item => item.status === 'in-progress')
+  // Copy before sorting so the caller's array order is not changed
+  const appInProgressIndex = [...applicationStatuses].sort((a, b) => b.applicationIndex - a.applicationIndex).find(item => item.status === 'in-progress')
 
   if (appInProgressIndex) {
     return appInProgressIndex.applicationIndex
